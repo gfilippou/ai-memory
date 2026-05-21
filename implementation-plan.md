@@ -21,7 +21,7 @@ Use:
 
 - TypeScript
 - Node.js
-- pnpm
+- npm
 - MCP TypeScript SDK
 - Docker (runtime packaging)
 - Git (persistence layer; the remote repo is the source of truth - any git host works)
@@ -79,8 +79,6 @@ ai-memory/
 │       │   └── .gitkeep
 │       └── prompts/
 │           └── .gitkeep
-├── scripts/
-│   └── init-project.ts
 ├── mcp-server/
 │   └── src/
 │       ├── index.ts
@@ -228,8 +226,9 @@ Example:
 Rules:
 
 - **Every** MCP call writes one action-log entry, including failed calls and read-only calls.
-- For mutating tools, the log entry is committed together with the data changes (one commit per call).
-- For read-only tools (`list_projects`, `get_project`), a commit containing only the log entry is created and pushed.
+- For mutating tools, the log entry is appended to `MCP_ACTION_LOG.ndjson` and committed together with the data changes (one commit per call).
+- For read-only tools (`list_projects`, `get_project`), the log entry is **not** committed immediately. It is buffered in a local-only file `.mcp-pending-logs.ndjson` (gitignored, lives inside the working clone but never tracked). On the **next mutating call**, the pending entries are drained: they are appended to `MCP_ACTION_LOG.ndjson` in original order, included in the mutating call's commit, and `.mcp-pending-logs.ndjson` is truncated. This avoids the per-read network round-trip while still preserving log order to the remote.
+- If the server is shut down or crashes before a mutating call drains the buffer, the buffered read entries are persisted in `.mcp-pending-logs.ndjson` on disk. On next startup, the server flushes them into `MCP_ACTION_LOG.ndjson` as part of the startup sync (post-fetch, pre-accept-calls) so they aren't lost. The flush requires a commit + push at startup; if the buffer is empty, no commit is made.
 - `client_name` and `client_version` are read from the MCP `initialize` handshake's `clientInfo` and reused for every call from that connection.
 
 ---
@@ -336,13 +335,13 @@ scripts/init-project.ts
 Command:
 
 ```bash
-pnpm project:init <project_id> <display_name> [description]
+npm run project:init -- <project_id> <display_name> [description]
 ```
 
 Example:
 
 ```bash
-pnpm project:init ai-memory-system "AI Memory System" "Local-first AI memory repo."
+npm run project:init -- ai-memory-system "AI Memory System" "Local-first AI memory repo."
 ```
 
 Behavior:
@@ -367,7 +366,7 @@ Behavior:
 
 ## package.json
 
-Use ESM. Include scripts:
+Use ESM. Use npm (not pnpm or yarn). Include scripts:
 
 ```json
 {
@@ -390,6 +389,8 @@ Use ESM. Include scripts:
   }
 }
 ```
+
+Install with `npm install`. Commit the resulting `package-lock.json`.
 
 ## tsconfig.json
 
@@ -432,16 +433,14 @@ RUN apk add --no-cache git openssh-client ca-certificates
 
 WORKDIR /app
 
-RUN corepack enable && corepack prepare pnpm@latest --activate
-
-COPY package.json pnpm-lock.yaml* ./
-RUN pnpm install --frozen-lockfile || pnpm install
+COPY package.json package-lock.json ./
+RUN npm ci
 
 COPY . .
 
 ENV AI_MEMORY_WORK_DIR=/data/ai-memory
 
-CMD ["pnpm", "mcp:start"]
+CMD ["npm", "run", "mcp:start"]
 ```
 
 Run locally for stdio testing:
@@ -499,11 +498,11 @@ For implementation detail, read the files. For manual verification steps, see `M
 Provide a step-by-step manual verification doc the user can walk through to confirm each component works. Required sections:
 
 1. **Git remote setup** - create a private repo on any git host (GitHub, GitLab, Gitea, self-hosted, etc.) and provision write access. For HTTPS auth, generate an access token with write permission and export `AI_MEMORY_REPO_URL`, `AI_MEMORY_GIT_TOKEN`, `AI_MEMORY_GIT_TOKEN_USER` (if your provider needs something other than the GitHub default), and `AI_MEMORY_WORK_DIR=/tmp/ai-memory-test`. For SSH, set `AI_MEMORY_REPO_URL` to the SSH URL and ensure your SSH key is available. Initialize the remote with at least a README so the branch exists before the first call.
-2. **Install and typecheck** - `pnpm install`, `pnpm typecheck`.
-3. **Server startup smoke test** - run `pnpm mcp:start` with no MCP client. Confirm it clones into `AI_MEMORY_WORK_DIR`, performs the push-access check, then waits on stdio. Confirm that removing the token and restarting produces a clean error message and exits non-zero.
-4. **CLI init** - `pnpm project:init test-project "Test Project" "desc"`. Verify `projects/test-project/` was created locally, that `PROJECTS.json` has the entry, that `MCP_ACTION_LOG.ndjson` has a `script:init_project` line, and that `git log` on the working clone shows a corresponding commit pushed to GitHub. Re-run the same command and confirm it fails cleanly (no second commit, action log gets a `status: "error"` line).
+2. **Install and typecheck** - `npm install`, `npm run typecheck`.
+3. **Server startup smoke test** - run `npm run mcp:start` with no MCP client. Confirm it clones into `AI_MEMORY_WORK_DIR`, performs the push-access check, then waits on stdio. Confirm that removing the token and restarting produces a clean error message and exits non-zero.
+4. **CLI init** - `npm run project:init test-project "Test Project" "desc"`. Verify `projects/test-project/` was created locally, that `PROJECTS.json` has the entry, that `MCP_ACTION_LOG.ndjson` has a `script:init_project` line, and that `git log` on the working clone shows a corresponding commit pushed to GitHub. Re-run the same command and confirm it fails cleanly (no second commit, action log gets a `status: "error"` line).
 5. **MCP server manual call** - how to send each MCP tool call by hand. MCP stdio servers cannot be hit with `curl` (curl speaks HTTP). For manual stdio testing, document one of these:
-   - Use the official `@modelcontextprotocol/inspector` CLI (`npx @modelcontextprotocol/inspector pnpm mcp:start`) which provides an interactive UI to call tools and inspect responses. **Recommended.**
+   - Use the official `@modelcontextprotocol/inspector` CLI (`npx @modelcontextprotocol/inspector npm run mcp:start --silent`) which provides an interactive UI to call tools and inspect responses. **Recommended.**
    - Or pipe JSON-RPC messages directly to stdin and read stdout. Provide a copy-pasteable example payload for each of the 9 tools (`list_projects`, `get_project`, `init_project`, `start_conversation`, `append_conversation_turn`, `save_decision`, `append_todo`, `update_current_state`, `log_prompt`) and the expected effect on the filesystem **and** on the remote (one new commit per call - mutating calls commit data + log; read-only calls commit log only).
 6. **Docker run** - `docker build -t ai-memory-mcp .` then `docker run --rm -i -e AI_MEMORY_REPO_URL=... -e AI_MEMORY_GIT_TOKEN=... -v ai-memory-data:/data/ai-memory ai-memory-mcp`. Confirm the container clones the repo, the inspector connects, calls succeed, and commits land on the remote from inside the container.
 7. **Action log verification** - after each test (read or write), show the user which line they should see appended to `MCP_ACTION_LOG.ndjson`, including `client_name` and `client_version` populated from the MCP inspector's handshake.
@@ -520,7 +519,7 @@ Implement stdio transport first.
 The server should run with:
 
 ```bash
-pnpm mcp:start
+npm run mcp:start
 ```
 
 ## MCP Client Identity
@@ -1118,11 +1117,11 @@ Run the acceptance checks against a throwaway private repo on any git host, with
 
 The implementation is complete when:
 
-1. `pnpm install` succeeds.
-2. `pnpm typecheck` succeeds.
+1. `npm install` succeeds.
+2. `npm run typecheck` succeeds.
 3. Starting the MCP server with missing required env vars (`AI_MEMORY_REPO_URL`, `AI_MEMORY_WORK_DIR`), or with credentials that fail the push-access check, exits non-zero with a clear single-line error.
 4. Starting the MCP server with valid env vars clones the repo into `AI_MEMORY_WORK_DIR`, passes the push-access check, and waits on stdio.
-5. `pnpm project:init test-project "Test Project"` creates:
+5. `npm run project:init test-project "Test Project"` creates:
 
 ```text
 projects/test-project/
@@ -1136,7 +1135,7 @@ projects/test-project/
 ```
 
 6. `PROJECTS.json` contains exactly one entry for `test-project`.
-7. The `pnpm project:init` run produces exactly one new commit on the configured branch in the remote, with message `script:init_project: test-project`.
+7. The `npm run project:init` run produces exactly one new commit on the configured branch in the remote, with message `script:init_project: test-project`.
 8. Running the same init command again fails cleanly. The action log entry for the failure is pushed to the remote as its own commit.
 9. `MCP_ACTION_LOG.ndjson` records **every** MCP call (read and write, success and failure). Each tool call corresponds to exactly one line.
 10. Every MCP tool call (mutating or read-only) produces exactly one commit and one push.
