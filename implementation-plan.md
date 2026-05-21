@@ -5,9 +5,11 @@ Below is a concrete implementation spec you can give to an agent.
 
 ## Goal
 
-Implement a local-first, git-tracked AI memory repository that allows LLM clients to create projects, append conversation logs, and update structured project memory through a formal MCP server interface.
+Implement a GitHub-backed AI memory repository that allows LLM clients to create projects, append conversation logs, and update structured project memory through a formal MCP server interface.
 
-The repository is the source of truth. LLMs are transient clients.
+The GitHub repo is the source of truth. The MCP server holds a working clone, performs each operation against that clone, commits, and pushes. LLMs are transient clients - they never touch the filesystem directly.
+
+The MCP server is packaged as a Docker container, intended to run locally first and on a home server or VPS later. It requires a GitHub write token mounted as an env var. If it cannot reach or push to the repo, it fails closed (no degraded local-only mode).
 
 ---
 
@@ -19,9 +21,32 @@ Use:
 - Node.js
 - pnpm
 - MCP TypeScript SDK
+- Docker (runtime packaging)
+- Git + GitHub (persistence layer; the repo is the source of truth)
 - Markdown files for human-readable project memory
 - JSON for project index
 - NDJSON for action log
+
+## Architecture
+
+```
+LLM client (Claude Code, Claude Desktop, Codex CLI, ...)
+    │
+    │  MCP stdio
+    ▼
+MCP server (this codebase, running in a Docker container)
+    │
+    │  git fetch / reset on read
+    │  git add / commit / push on mutating write
+    ▼
+GitHub repo (source of truth)
+```
+
+- The MCP server is the only writer to the GitHub repo (the human user can also push manually; the MCP rebases on every call so manual edits are not clobbered).
+- Each mutating MCP tool call results in one commit and one push.
+- Read-only MCP tool calls (`list_projects`, `get_project`) pull but do not commit. They are not recorded in `MCP_ACTION_LOG.ndjson`.
+- The container holds the working clone at `AI_MEMORY_WORK_DIR` (default `/data/ai-memory`).
+- The server fails closed: if it cannot reach or push to the repo at startup, it exits.
 
 ---
 
@@ -38,6 +63,8 @@ ai-memory/
 ├── package.json
 ├── tsconfig.json
 ├── .gitignore
+├── Dockerfile
+├── .dockerignore
 ├── templates/
 │   └── project/
 │       ├── README.md
@@ -170,13 +197,16 @@ Each line:
 ```ts
 type ActionLogEntry = {
   ts: string;
-  llm_id?: string;
+  llm_id?: string;          // caller-provided tag, e.g. "claude-code-cli-session-xyz"
+  client_name?: string;     // auto-captured from MCP initialize handshake (clientInfo.name)
+  client_version?: string;  // auto-captured from MCP initialize handshake (clientInfo.version)
   project_id?: string;
   conversation_id?: string;
   tool: string;
   status: "ok" | "error";
   target?: string;
   message?: string;
+  commit_sha?: string;      // git commit hash this entry was persisted in (only for successful mutating tools)
 };
 ```
 
@@ -186,14 +216,21 @@ Example:
 {
   "ts": "2026-05-21T12:03:44.120Z",
   "llm_id": "claude-code",
+  "client_name": "claude-code",
+  "client_version": "1.5.10",
   "project_id": "ai-memory-system",
   "tool": "save_decision",
   "status": "ok",
-  "target": "projects/ai-memory-system/DECISIONS.md"
+  "target": "projects/ai-memory-system/DECISIONS.md",
+  "commit_sha": "a1b2c3d4e5f6"
 }
 ```
 
-Every MCP call must write one action-log entry, including failed calls.
+Rules:
+
+- Every **mutating** MCP call writes one action-log entry, including failed calls.
+- Read-only MCP calls (`list_projects`, `get_project`) are **not** logged. The action log is for changes only.
+- `client_name` and `client_version` are read from the MCP `initialize` handshake's `clientInfo` and reused for every call from that connection. `llm_id` is read from the tool input on each call (optional).
 
 ---
 
@@ -310,18 +347,21 @@ pnpm project:init ai-memory-system "AI Memory System" "Local-first AI memory rep
 
 Behavior:
 
-1. Validate `project_id`.
-2. Load `PROJECTS.json`.
-3. Fail if project ID already exists.
-4. Create `projects/<project_id>/`.
-5. Copy template files.
-6. Replace placeholders:
+1. Resolve the working clone via the same env vars as the MCP server (`AI_MEMORY_REPO_URL`, `AI_MEMORY_GITHUB_TOKEN`, `AI_MEMORY_WORK_DIR`, etc). Fail if env vars are missing or the clone cannot be reached.
+2. `git fetch origin $BRANCH && git reset --hard origin/$BRANCH`.
+3. Validate `project_id`.
+4. Load `PROJECTS.json`.
+5. Fail if project ID already exists (append an `error` line to `MCP_ACTION_LOG.ndjson`, push it, then exit non-zero).
+6. Create `projects/<project_id>/`.
+7. Copy template files.
+8. Replace placeholders:
    - `{{project_id}}`
    - `{{display_name}}`
-   - `{{description}}`
+   - `{{description}}` (if not provided, render the placeholder as the empty string, leaving no description paragraph)
 
-7. Add entry to `PROJECTS.json`.
-8. Append action log entry with tool name `script:init_project`.
+9. Add entry to `PROJECTS.json` (`created_at` = `updated_at` = now; omit `description` key if not provided).
+10. Append action log entry with tool name `script:init_project`.
+11. `git add` the new files + `PROJECTS.json` + `MCP_ACTION_LOG.ndjson`, `git commit -m "script:init_project: <project_id>"`, `git push origin $BRANCH`.
 
 ---
 
@@ -381,6 +421,56 @@ node_modules/
 .env.*
 ```
 
+## Dockerfile
+
+Provide at repo root:
+
+```dockerfile
+FROM node:22-alpine
+
+RUN apk add --no-cache git openssh-client ca-certificates
+
+WORKDIR /app
+
+RUN corepack enable && corepack prepare pnpm@latest --activate
+
+COPY package.json pnpm-lock.yaml* ./
+RUN pnpm install --frozen-lockfile || pnpm install
+
+COPY . .
+
+ENV AI_MEMORY_WORK_DIR=/data/ai-memory
+
+CMD ["pnpm", "mcp:start"]
+```
+
+Run locally for stdio testing:
+
+```bash
+docker build -t ai-memory-mcp .
+
+docker run --rm -i \
+  -e AI_MEMORY_REPO_URL=https://github.com/<owner>/<name>.git \
+  -e AI_MEMORY_GITHUB_TOKEN=<token> \
+  -v ai-memory-data:/data/ai-memory \
+  ai-memory-mcp
+```
+
+The `-i` flag is required for MCP stdio. The volume mount on `/data/ai-memory` makes the clone persist across container restarts (otherwise each restart re-clones from scratch, which is fine but slower).
+
+## .dockerignore
+
+```text
+node_modules/
+.git/
+*.log
+.DS_Store
+.env
+.env.*
+projects/
+MCP_ACTION_LOG.ndjson
+```
+
 ## Top-level README.md
 
 Keep deliberately brief (~10 lines). Explain only what this repo is and where to look. Do not list current folder structure, file names, or tool descriptions. That detail belongs in the code and will rot in a top-level README.
@@ -408,13 +498,16 @@ For implementation detail, read the files. For manual verification steps, see `M
 
 Provide a step-by-step manual verification doc the user can walk through to confirm each component works. Required sections:
 
-1. **Install and typecheck** - `pnpm install`, `pnpm typecheck`.
-2. **CLI init** - `pnpm project:init test-project "Test Project" "desc"`, then re-run to confirm it fails cleanly; verify `projects/test-project/` contents, `PROJECTS.json` entry, and the corresponding `MCP_ACTION_LOG.ndjson` line.
-3. **MCP server smoke test** - how to start the server (`pnpm mcp:start`) and how to send each MCP tool call by hand. MCP stdio servers cannot be hit with `curl` (curl is for HTTP). For manual stdio testing, document one of these:
-   - Use the official `@modelcontextprotocol/inspector` CLI (`npx @modelcontextprotocol/inspector pnpm mcp:start`) which provides an interactive UI to call tools and inspect responses.
-   - Or pipe JSON-RPC messages directly to stdin and read stdout. Provide a copy-pasteable example payload for each of the 9 tools (`list_projects`, `get_project`, `init_project`, `start_conversation`, `append_conversation_turn`, `save_decision`, `append_todo`, `update_current_state`, `log_prompt`) and the expected effect on the filesystem.
-4. **Action log verification** - after each test, show the user which line they should expect to see appended to `MCP_ACTION_LOG.ndjson`.
-5. **Failure cases** - calling `get_project` on a nonexistent project, `append_conversation_turn` with a bad `conversation_id`, `init_project` with an invalid slug. Confirm the failure is reported clearly and a `status: "error"` entry is appended to the action log.
+1. **GitHub setup** - create a private GitHub repo (e.g. `ai-memory`) and a Personal Access Token with `Contents: write`. Export `AI_MEMORY_REPO_URL`, `AI_MEMORY_GITHUB_TOKEN`, `AI_MEMORY_WORK_DIR=/tmp/ai-memory-test`. Note: the very first run will push an empty `PROJECTS.json` and the templates folder, so the GitHub repo needs to be initialized with at least a README (or be empty + the local clone gets pushed on first action).
+2. **Install and typecheck** - `pnpm install`, `pnpm typecheck`.
+3. **Server startup smoke test** - run `pnpm mcp:start` with no MCP client. Confirm it clones into `AI_MEMORY_WORK_DIR`, performs the push-access check, then waits on stdio. Confirm that removing the token and restarting produces a clean error message and exits non-zero.
+4. **CLI init** - `pnpm project:init test-project "Test Project" "desc"`. Verify `projects/test-project/` was created locally, that `PROJECTS.json` has the entry, that `MCP_ACTION_LOG.ndjson` has a `script:init_project` line, and that `git log` on the working clone shows a corresponding commit pushed to GitHub. Re-run the same command and confirm it fails cleanly (no second commit, action log gets a `status: "error"` line).
+5. **MCP server manual call** - how to send each MCP tool call by hand. MCP stdio servers cannot be hit with `curl` (curl speaks HTTP). For manual stdio testing, document one of these:
+   - Use the official `@modelcontextprotocol/inspector` CLI (`npx @modelcontextprotocol/inspector pnpm mcp:start`) which provides an interactive UI to call tools and inspect responses. **Recommended.**
+   - Or pipe JSON-RPC messages directly to stdin and read stdout. Provide a copy-pasteable example payload for each of the 9 tools (`list_projects`, `get_project`, `init_project`, `start_conversation`, `append_conversation_turn`, `save_decision`, `append_todo`, `update_current_state`, `log_prompt`) and the expected effect on the filesystem **and** on the GitHub repo (one new commit per mutating call).
+6. **Docker run** - `docker build -t ai-memory-mcp .` then `docker run --rm -i -e AI_MEMORY_REPO_URL=... -e AI_MEMORY_GITHUB_TOKEN=... -v ai-memory-data:/data/ai-memory ai-memory-mcp`. Confirm the container clones the repo, the inspector connects, calls succeed, and commits land on GitHub from inside the container.
+7. **Action log verification** - after each mutating test, show the user which line they should see appended to `MCP_ACTION_LOG.ndjson`, including `client_name` and `client_version` populated from the MCP inspector's handshake.
+8. **Failure cases** - calling `get_project` on a nonexistent project, `append_conversation_turn` with a bad `conversation_id`, `init_project` with an invalid slug, running with a token that lacks write permission. Confirm each failure is reported clearly. For tool-input failures, confirm a `status: "error"` entry is appended and pushed to the repo. For startup failures (bad token, unreachable repo), confirm the server exits cleanly without accepting any MCP calls.
 
 ---
 
@@ -429,6 +522,26 @@ The server should run with:
 ```bash
 pnpm mcp:start
 ```
+
+## MCP Client Identity
+
+The server captures the calling client's identity from the MCP `initialize` handshake. The handshake includes a `clientInfo: { name: string; version: string }` object, which the MCP TypeScript SDK exposes to the server.
+
+On `initialize`, the server stores `clientInfo.name` and `clientInfo.version` for the lifetime of the connection and includes them on every subsequent action log entry as `client_name` and `client_version`. This lets the log distinguish:
+
+- `claude-code` (Claude Code CLI)
+- `claude-desktop` (Claude Desktop app)
+- `codex-cli` (OpenAI Codex CLI)
+- `codex-vscode` (OpenAI Codex VS Code extension)
+- any other future MCP-aware client
+
+This is **automatic** - clients do not have to opt in.
+
+The `llm_id` field on tool inputs is separate, caller-supplied, and optional. Use it for finer-grained tagging (e.g. session ID, model variant), not for client identity.
+
+### Out of scope for this MCP server
+
+Web-only LLM interfaces (chatgpt.com, gemini.google.com, claude.ai web) do not currently support calling local MCP servers from the browser. They cannot be wired up directly to this MCP server. If you want those clients to read/write memory, you would need to build a separate web bridge (HTTP API in front of the MCP server, plus a browser extension or copy-paste UX). Not implemented here.
 
 ---
 
@@ -803,15 +916,87 @@ Output:
 
 # Implementation Requirements
 
-## Repo Root Resolution
+## Working Clone Resolution
 
-The MCP server must locate the repository root deterministically. Resolution order:
+The MCP server operates against a local working clone of the GitHub-backed memory repo. Required env vars:
 
-1. If `AI_MEMORY_ROOT` env var is set, use it. The path must exist and contain `PROJECTS.json`; otherwise fail.
-2. Else, walk upward from `process.cwd()` looking for `PROJECTS.json`. First match wins.
-3. Else, exit with a clear error pointing the user at setting `AI_MEMORY_ROOT`.
+- `AI_MEMORY_REPO_URL` - HTTPS URL of the GitHub repo (e.g. `https://github.com/<owner>/<name>.git`). **Required.**
+- `AI_MEMORY_GITHUB_TOKEN` - GitHub Personal Access Token (or fine-grained token) with `Contents: write` permission on that repo. **Required.**
+- `AI_MEMORY_WORK_DIR` - Absolute path to the working clone on disk. **Required.** Defaults to `/data/ai-memory` in the Docker image.
+- `AI_MEMORY_BRANCH` - Branch to read/write. Optional, defaults to `main`.
+- `AI_MEMORY_COMMIT_AUTHOR_NAME` - Git author name. Optional, defaults to `ai-memory-mcp`.
+- `AI_MEMORY_COMMIT_AUTHOR_EMAIL` - Git author email. Optional, defaults to `ai-memory-mcp@localhost`.
 
-The CLI script (`scripts/init-project.ts`) uses the same resolution.
+Startup behavior (executed once before the server accepts any MCP calls):
+
+1. Verify all required env vars are set. If not, exit with a clear error.
+2. If `AI_MEMORY_WORK_DIR` does not exist or is empty: `git clone --branch $BRANCH <authenticated-url> $WORK_DIR`. The token is injected into the URL as `https://x-access-token:$AI_MEMORY_GITHUB_TOKEN@github.com/...`.
+3. If `AI_MEMORY_WORK_DIR` already contains a clone of the correct repo: `git fetch origin $BRANCH && git reset --hard origin/$BRANCH`.
+4. Verify push access by performing `git push --dry-run origin $BRANCH` (or by creating an empty test commit and reverting; choose the cleaner option). If verification fails, exit.
+5. Only after these checks pass, open the MCP stdio transport.
+
+If any step fails, the server prints a clear, single-line error containing which env var or which git operation failed, then exits with non-zero status.
+
+The CLI script (`scripts/init-project.ts`) uses the same env vars and operates on the same working clone. The CLI also commits and pushes its changes.
+
+## GitHub Sync Layer
+
+All MCP tool calls and CLI script invocations operate against the working clone, then sync to GitHub.
+
+### Concurrency
+
+A single in-process mutex serializes all tool calls. Pulls and pushes are not interleaved.
+
+### Mutating-tool flow
+
+For every successful mutating tool call (`init_project`, `start_conversation`, `append_conversation_turn`, `save_decision`, `append_todo`, `update_current_state`, `log_prompt`):
+
+1. Acquire mutex.
+2. `git fetch origin $BRANCH && git reset --hard origin/$BRANCH` (sync the working clone to remote).
+3. Perform the file write(s) and `PROJECTS.json` update.
+4. Append the action log entry to `MCP_ACTION_LOG.ndjson` (status `ok` for now; will be rewritten as `error` on failure paths).
+5. `git add` the changed files + `PROJECTS.json` + `MCP_ACTION_LOG.ndjson`.
+6. `git commit -m "<tool>: <project_id_or_summary>"` with the configured author.
+7. `git push origin $BRANCH`. If push is rejected (because someone pushed concurrently), goto step 2 and retry. Max 3 retries; if still failing, treat as an error.
+8. Release mutex.
+
+Note on traceability: `commit_sha` is **not** written into the action log line for v1 (it would require an amend + force-push or a second commit, neither of which is worth the complexity). Use `git log --grep="<tool>: <project_id>"` for after-the-fact lookup. The schema's `commit_sha` field stays defined as optional so the format is forward-compatible, but no v1 entry sets it.
+
+### Failure handling for mutating calls
+
+If steps 3-7 fail at any point:
+
+1. `git reset --hard origin/$BRANCH` to discard partial changes in the working clone.
+2. Append a `status: "error"` entry to `MCP_ACTION_LOG.ndjson` with the error message.
+3. Commit and push just the action log entry (so the failure is recorded in the source of truth). If even that push fails, log to stderr and return the error to the MCP caller; the log entry remains in the local clone and will sync on the next successful mutating call.
+4. Release mutex.
+5. Return error to the MCP caller.
+
+### Read-only-tool flow
+
+For `list_projects` and `get_project`:
+
+1. Acquire mutex.
+2. `git fetch origin $BRANCH && git reset --hard origin/$BRANCH`.
+3. Read the requested files.
+4. Release mutex.
+5. Return data to the caller.
+
+Reads do not commit, do not push, do not bump `updated_at`, and are not written to the action log.
+
+### Commit message format
+
+```
+<tool>: <project_id_or_summary>
+
+target: <relative path or "-">
+llm_id: <llm_id or "-">
+client: <client_name>@<client_version or "-">
+```
+
+### Authentication
+
+The GitHub token is embedded in the remote URL via `git remote set-url origin https://x-access-token:$AI_MEMORY_GITHUB_TOKEN@github.com/<owner>/<name>.git` at startup. This avoids needing a credential helper or SSH keys inside the container.
 
 ## Title Slug Algorithm
 
@@ -926,11 +1111,15 @@ Failed calls must still append to `MCP_ACTION_LOG.ndjson`.
 
 # Acceptance Criteria
 
+Run the acceptance checks against a throwaway private GitHub repo created for the purpose, with `AI_MEMORY_REPO_URL`, `AI_MEMORY_GITHUB_TOKEN`, and `AI_MEMORY_WORK_DIR` set.
+
 The implementation is complete when:
 
 1. `pnpm install` succeeds.
 2. `pnpm typecheck` succeeds.
-3. `pnpm project:init test-project "Test Project"` creates:
+3. Starting the MCP server with missing or invalid env vars (`AI_MEMORY_REPO_URL`, `AI_MEMORY_GITHUB_TOKEN`) exits non-zero with a clear single-line error.
+4. Starting the MCP server with valid env vars clones the repo into `AI_MEMORY_WORK_DIR`, passes the push-access check, and waits on stdio.
+5. `pnpm project:init test-project "Test Project"` creates:
 
 ```text
 projects/test-project/
@@ -943,17 +1132,21 @@ projects/test-project/
 └── prompts/
 ```
 
-4. `PROJECTS.json` contains exactly one entry for `test-project`.
-5. Running the same init command again fails cleanly.
-6. `MCP_ACTION_LOG.ndjson` records both successful and failed operations.
-7. MCP `list_projects` returns `test-project`.
-8. MCP `start_conversation` creates a Markdown conversation file.
-9. MCP `append_conversation_turn` appends a role-stamped message.
-10. MCP `save_decision` appends to `DECISIONS.md`.
-11. MCP `append_todo` appends to `TODO.md`.
-12. MCP `update_current_state` overwrites `CURRENT_STATE.md` in canonical structure.
-13. MCP `log_prompt` creates a prompt Markdown file.
-14. All generated files are git-trackable plain text.
+6. `PROJECTS.json` contains exactly one entry for `test-project`.
+7. The `pnpm project:init` run produces exactly one new commit on the configured branch in the GitHub repo, with message `script:init_project: test-project`.
+8. Running the same init command again fails cleanly. The action log entry for the failure is pushed to the repo as its own commit.
+9. `MCP_ACTION_LOG.ndjson` records mutating operations only (both success and failure); read-only tools do not appear.
+10. Each mutating MCP tool call produces exactly one commit and one push.
+11. Action log entries include `client_name` and `client_version` from the MCP `initialize` handshake.
+12. MCP `list_projects` returns `test-project`.
+13. MCP `start_conversation` creates a Markdown conversation file and pushes it.
+14. MCP `append_conversation_turn` appends a role-stamped message.
+15. MCP `save_decision` appends to `DECISIONS.md`.
+16. MCP `append_todo` appends to `TODO.md`.
+17. MCP `update_current_state` overwrites `CURRENT_STATE.md` in canonical structure.
+18. MCP `log_prompt` creates a prompt Markdown file.
+19. All generated files are git-trackable plain text.
+20. `docker build -t ai-memory-mcp .` succeeds and `docker run --rm -i -e AI_MEMORY_REPO_URL=... -e AI_MEMORY_GITHUB_TOKEN=... -v ai-memory-data:/data/ai-memory ai-memory-mcp` performs the same end-to-end flow as the local Node run.
 
 ```
 
