@@ -31,9 +31,13 @@ Final layout:
 
 ```text
 ai-memory/
+├── README.md
+├── MANUAL_TESTS.md
 ├── PROJECTS.json
 ├── MCP_ACTION_LOG.ndjson
 ├── package.json
+├── tsconfig.json
+├── .gitignore
 ├── templates/
 │   └── project/
 │       ├── README.md
@@ -323,26 +327,94 @@ Behavior:
 
 ## package.json
 
-Include scripts:
+Use ESM. Include scripts:
 
 ```json
 {
+  "name": "ai-memory",
+  "private": true,
+  "type": "module",
   "scripts": {
     "project:init": "tsx scripts/init-project.ts",
     "mcp:start": "tsx mcp-server/src/index.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "latest",
-    "zod": "latest"
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^3.23.0"
   },
   "devDependencies": {
-    "tsx": "latest",
-    "typescript": "latest",
-    "@types/node": "latest"
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "@types/node": "^22.0.0"
   }
 }
 ```
+
+## tsconfig.json
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "noEmit": true,
+    "isolatedModules": true
+  },
+  "include": ["scripts/**/*.ts", "mcp-server/src/**/*.ts"]
+}
+```
+
+## .gitignore
+
+```text
+node_modules/
+*.log
+.DS_Store
+.env
+.env.*
+```
+
+## Top-level README.md
+
+Keep deliberately brief (~10 lines). Explain only what this repo is and where to look. Do not list current folder structure, file names, or tool descriptions. That detail belongs in the code and will rot in a top-level README.
+
+Required content (roughly):
+
+```md
+# ai-memory
+
+Local-first, git-tracked AI memory repository. The repo is the source of truth; LLMs are transient clients that read and write through an MCP server.
+
+What lives here:
+
+- `projects/` - per-project memory (current state, architecture, decisions, todos, conversation logs, prompts)
+- `mcp-server/` - the MCP server LLM clients talk to
+- `templates/` - markdown templates used when creating new projects
+- `scripts/` - CLI utilities (e.g. project init)
+- `PROJECTS.json` - authoritative project index
+- `MCP_ACTION_LOG.ndjson` - append-only log of every MCP call
+
+For implementation detail, read the files. For manual verification steps, see `MANUAL_TESTS.md`.
+```
+
+## MANUAL_TESTS.md
+
+Provide a step-by-step manual verification doc the user can walk through to confirm each component works. Required sections:
+
+1. **Install and typecheck** - `pnpm install`, `pnpm typecheck`.
+2. **CLI init** - `pnpm project:init test-project "Test Project" "desc"`, then re-run to confirm it fails cleanly; verify `projects/test-project/` contents, `PROJECTS.json` entry, and the corresponding `MCP_ACTION_LOG.ndjson` line.
+3. **MCP server smoke test** - how to start the server (`pnpm mcp:start`) and how to send each MCP tool call by hand. MCP stdio servers cannot be hit with `curl` (curl is for HTTP). For manual stdio testing, document one of these:
+   - Use the official `@modelcontextprotocol/inspector` CLI (`npx @modelcontextprotocol/inspector pnpm mcp:start`) which provides an interactive UI to call tools and inspect responses.
+   - Or pipe JSON-RPC messages directly to stdin and read stdout. Provide a copy-pasteable example payload for each of the 9 tools (`list_projects`, `get_project`, `init_project`, `start_conversation`, `append_conversation_turn`, `save_decision`, `append_todo`, `update_current_state`, `log_prompt`) and the expected effect on the filesystem.
+4. **Action log verification** - after each test, show the user which line they should expect to see appended to `MCP_ACTION_LOG.ndjson`.
+5. **Failure cases** - calling `get_project` on a nonexistent project, `append_conversation_turn` with a bad `conversation_id`, `init_project` with an invalid slug. Confirm the failure is reported clearly and a `status: "error"` entry is appended to the action log.
 
 ---
 
@@ -730,6 +802,68 @@ Output:
 ---
 
 # Implementation Requirements
+
+## Repo Root Resolution
+
+The MCP server must locate the repository root deterministically. Resolution order:
+
+1. If `AI_MEMORY_ROOT` env var is set, use it. The path must exist and contain `PROJECTS.json`; otherwise fail.
+2. Else, walk upward from `process.cwd()` looking for `PROJECTS.json`. First match wins.
+3. Else, exit with a clear error pointing the user at setting `AI_MEMORY_ROOT`.
+
+The CLI script (`scripts/init-project.ts`) uses the same resolution.
+
+## Title Slug Algorithm
+
+Used for conversation and prompt filenames. Algorithm:
+
+1. Lowercase the input.
+2. Replace any run of characters that are not `[a-z0-9]` with a single `-`.
+3. Strip leading and trailing `-`.
+4. Truncate to 60 characters; if truncation lands mid-run, strip a trailing `-` again.
+5. If the result is empty, use `untitled`.
+
+Only `[a-z0-9-]` may appear in the final slug. No underscores, no dots, no unicode.
+
+## Filename Collision Handling
+
+For `start_conversation` and `log_prompt`, the base filename is:
+
+```text
+YYYY-MM-DDTHH-mm-ssZ--<slugified-title>.md
+```
+
+If that file already exists, append `-2`, `-3`, ... before `.md` and try again until a free name is found:
+
+```text
+2026-05-21T12-00-00Z--my-title.md
+2026-05-21T12-00-00Z--my-title-2.md
+2026-05-21T12-00-00Z--my-title-3.md
+```
+
+The conversation ID is the resolved filename without `.md`.
+
+## PROJECTS.json updated_at Policy
+
+`updated_at` on a project entry must be bumped (to the current ISO timestamp) on every successful MCP tool call that mutates files inside that project's directory. This covers `init_project` (sets created_at = updated_at), `start_conversation`, `append_conversation_turn`, `save_decision`, `append_todo`, `update_current_state`, `log_prompt`.
+
+Manual edits the user makes directly to project files cannot be detected by the MCP server, so `updated_at` reflects "last MCP-driven write" and that's expected.
+
+Read-only tools (`list_projects`, `get_project`) must not bump `updated_at`.
+
+## Action Log Tool Naming
+
+The `tool` field in `MCP_ACTION_LOG.ndjson` distinguishes call source:
+
+- CLI script `init-project.ts` writes `"tool": "script:init_project"`.
+- The MCP `init_project` tool writes `"tool": "init_project"` (no prefix).
+- All other MCP tools use their bare name as `tool`.
+
+This lets the log be filtered by origin (CLI vs LLM-via-MCP).
+
+## PROJECTS.json Optional Fields
+
+If `description` is not supplied to `init_project`, omit the key from the JSON entry entirely. Do not store an empty string. (Matches the optional `description?: string` field type.)
 
 ## Filesystem Safety
 
