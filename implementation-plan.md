@@ -1,13 +1,10 @@
-Below is a concrete implementation spec you can give to an agent.
-
-````md
 # AI Memory Repository + MCP Server Spec
 
 ## Goal
 
 Implement a git-backed AI memory repository that allows LLM clients to create projects, append conversation logs, and update structured project memory through a formal MCP server interface.
 
-The git repo is the source of truth. The MCP server holds a working clone of that repo, performs each operation against the clone, commits, and pushes. LLMs are transient clients - they never touch the filesystem directly.
+The git repo is the source of truth. The MCP server holds a working clone of that repo, performs each operation against the clone, commits and pushes mutating calls, and buffers read-call log entries until the next durable sync. LLMs are transient clients - they never touch the filesystem directly.
 
 The git host is intentionally not specified - any git remote works (GitHub, GitLab, Gitea, self-hosted, etc.). The MCP server only requires a git URL it can push to.
 
@@ -38,16 +35,18 @@ LLM client (Claude Code, Claude Desktop, Codex CLI, ...)
     ▼
 MCP server (this codebase, running in a Docker container)
     │
-    │  git fetch / reset on every call
-    │  git add / commit / push on every call (data + log, or log-only for reads)
+    │  git fetch / reset before every call
+    │  mutating calls: git add / commit / push data + drained logs
+    │  read calls: buffer logs locally; no commit until next mutation/startup flush
     ▼
 Git remote (source of truth - any provider: GitHub, GitLab, Gitea, self-hosted, ...)
 ```
 
-- The MCP server is the only programmatic writer to the remote (the human user can also push manually; the MCP rebases on every call so manual edits are not clobbered).
-- Every MCP tool call - read or write - is recorded in `MCP_ACTION_LOG.ndjson` and pushed to the remote.
+- The MCP server is the only programmatic writer to the remote (the human user can also push manually; the MCP server fetches and resets before every call so remote manual edits are picked up).
+- Every MCP tool call - read or write, success or failure - gets exactly one action-log entry. Mutating-call entries are pushed immediately when the remote is reachable. Read-only-call entries are first written to `.mcp-pending-logs.ndjson`, then flushed into `MCP_ACTION_LOG.ndjson` by the next mutating call or startup flush.
 - Mutating calls produce one commit containing both the data changes and the log entry.
-- Read-only calls (`list_projects`, `get_project`) produce a commit containing only the log entry (no data changes).
+- Failed mutating calls produce a log-only commit when the remote is reachable.
+- Read-only calls (`list_projects`, `get_project`) produce no commit on their own.
 - The container holds the working clone at `AI_MEMORY_WORK_DIR` (default `/data/ai-memory`).
 - The server fails closed: if it cannot reach or push to the remote at startup, it exits.
 
@@ -55,7 +54,7 @@ Git remote (source of truth - any provider: GitHub, GitLab, Gitea, self-hosted, 
 
 ## Repository Layout
 
-Final layout:
+Implementation repository layout after this spec is implemented:
 
 ```text
 ai-memory/
@@ -90,11 +89,19 @@ ai-memory/
 │   └── delete-project.ts
 └── projects/
 ```
-````
 
 No `PROJECTS.md`.
 
 No per-project `LLM_GUIDE.md`.
+
+## Runtime Path Roles
+
+Keep these paths separate in the implementation:
+
+- **Application root** - the directory containing the running server code (`process.cwd()` for local `npm run mcp:start`, `/app` inside Docker). The server reads packaged templates from `templates/project/` under this root.
+- **Working clone** - the directory at `AI_MEMORY_WORK_DIR`. The server writes project memory, `PROJECTS.json`, `MCP_ACTION_LOG.ndjson`, and `.mcp-pending-logs.ndjson` here.
+
+Runtime code must never write to the application root. `init_project` copies templates from the application root into the working clone, not from the working clone. This allows a brand-new memory remote that starts with only a README to be bootstrapped and used.
 
 ---
 
@@ -113,15 +120,16 @@ projects/<project_id>/
 └── prompts/
 ```
 
-`project_id` must be a slug:
+`project_id` must be a slug from 1 to 80 characters:
 
 ```regex
-^[a-z0-9][a-z0-9-]*[a-z0-9]$
+^[a-z0-9](?:[a-z0-9-]{0,78}[a-z0-9])?$
 ```
 
 Valid:
 
 ```text
+a
 ai-memory-system
 compiler
 trading-bot-v2
@@ -132,6 +140,7 @@ Invalid:
 ```text
 AI Memory
 ai_memory
+a-
 ../foo
 foo/
 ```
@@ -176,7 +185,7 @@ Example:
 ]
 ```
 
-There is no `archived` state. To stop using a project, run `npm run delete <project_id>` (see "Delete Script" below). Git history preserves what was there.
+There is no `archived` state. To stop using a project, run `npm run delete -- <project_id>` (see "Delete Script" below). Git history preserves what was there.
 
 Rules:
 
@@ -184,6 +193,8 @@ Rules:
 - MCP tools must not create duplicate project IDs.
 - MCP tools must not infer a new project if the requested one does not exist, except through `init_project`.
 - Writes to project files must validate that the project exists in `PROJECTS.json`.
+- On load, validate that `PROJECTS.json` is an array, each `project_id` is unique and matches the slug regex, and each `path` is exactly `projects/<project_id>`. Treat malformed data as a tool error and log it.
+- Keep entries sorted by `project_id` when writing the file so diffs remain stable.
 
 ---
 
@@ -194,6 +205,8 @@ Use append-only NDJSON:
 ```text
 MCP_ACTION_LOG.ndjson
 ```
+
+Initial content is an empty file. If it is missing in an existing remote, startup bootstrap creates it and records the bootstrap action as its first line.
 
 Each line:
 
@@ -227,11 +240,14 @@ Example:
 
 Rules:
 
-- **Every** MCP call writes one action-log entry, including failed calls and read-only calls.
+- **Every** MCP call writes exactly one action-log entry, including failed calls and read-only calls.
 - For mutating tools, the log entry is appended to `MCP_ACTION_LOG.ndjson` and committed together with the data changes (one commit per call).
+- For failed mutating tools, append a `status: "error"` entry and push a log-only commit when the remote is reachable. If the initial fetch/reset fails because the remote is unreachable, buffer the error entry locally in `.mcp-pending-logs.ndjson` and return an error.
 - For read-only tools (`list_projects`, `get_project`), the log entry is **not** committed immediately. It is buffered in a local-only file `.mcp-pending-logs.ndjson` (gitignored, lives inside the working clone but never tracked). On the **next mutating call**, the pending entries are drained: they are appended to `MCP_ACTION_LOG.ndjson` in original order, included in the mutating call's commit, and `.mcp-pending-logs.ndjson` is truncated. This avoids the per-read network round-trip while still preserving log order to the remote.
 - If the server is shut down or crashes before a mutating call drains the buffer, the buffered read entries are persisted in `.mcp-pending-logs.ndjson` on disk. On next startup, the server flushes them into `MCP_ACTION_LOG.ndjson` as part of the startup sync (post-fetch, pre-accept-calls) so they aren't lost. The flush requires a commit + push at startup; if the buffer is empty, no commit is made.
 - `client_name` and `client_version` are read from the MCP `initialize` handshake's `clientInfo` and reused for every call from that connection.
+- `target` is always a repo-relative path when there is a specific file target. Use `"-"` or omit it for calls with no single target.
+- `message` is reserved for concise error details or short extra context. Never include access tokens, authenticated remote URLs, or full stack traces in the action log.
 
 ---
 
@@ -431,13 +447,15 @@ node_modules/
 .DS_Store
 .env
 .env.*
+PROJECTS.json
 projects/
 MCP_ACTION_LOG.ndjson
+.mcp-pending-logs.ndjson
 ```
 
 ## Top-level README.md
 
-Keep deliberately brief (~10 lines). Explain only what this repo is and where to look. Do not list current folder structure, file names, or tool descriptions. That detail belongs in the code and will rot in a top-level README.
+Keep deliberately brief. Explain only what this repo is and where to look. Do not include the full folder tree or MCP tool descriptions; that detail belongs in the code and will rot in a top-level README.
 
 Required content (roughly):
 
@@ -465,18 +483,18 @@ Provide a step-by-step manual verification doc the user can walk through to conf
 1. **Git remote setup** - create a private repo on any git host (GitHub, GitLab, Gitea, self-hosted, etc.) and provision write access. For HTTPS auth, generate an access token with write permission and export `AI_MEMORY_REPO_URL`, `AI_MEMORY_GIT_TOKEN`, `AI_MEMORY_GIT_TOKEN_USER` (if your provider needs something other than the GitHub default), and `AI_MEMORY_WORK_DIR=/tmp/ai-memory-test`. For SSH, set `AI_MEMORY_REPO_URL` to the SSH URL and ensure your SSH key is available. Initialize the remote with at least a README so the branch exists before the first call.
 2. **Install and typecheck** - `npm install`, `npm run typecheck`.
 3. **Server startup smoke test** - run `npm run mcp:start` with no MCP client. Confirm it clones into `AI_MEMORY_WORK_DIR`, performs the push-access check, then waits on stdio. Confirm that removing the token and restarting produces a clean error message and exits non-zero.
-4. **MCP inspector setup** - in a separate terminal, run `npx @modelcontextprotocol/inspector npm run mcp:start --silent`. This launches the server under the inspector and opens an interactive UI in the browser. The MCP stdio servers cannot be hit with `curl` (curl speaks HTTP); the inspector is how you call tools manually.
+4. **MCP inspector setup** - in a separate terminal with the same env vars exported, run the MCP inspector with command `npm` and args `--silent run mcp:start` (for example, `npx @modelcontextprotocol/inspector -- npm --silent run mcp:start`). This launches the server under the inspector and opens an interactive UI in the browser. MCP stdio servers cannot be hit with `curl` (curl speaks HTTP); the inspector is how you call tools manually.
 5. **Walk through every tool via the inspector** - for each of the 9 tools (`list_projects`, `get_project`, `init_project`, `start_conversation`, `append_conversation_turn`, `save_decision`, `append_todo`, `update_current_state`, `log_prompt`), provide a copy-pasteable example payload and the expected effect on the filesystem and on the remote. Specifically check:
    - `init_project test-project "Test Project" "desc"` creates `projects/test-project/`, adds the entry to `PROJECTS.json`, produces one commit `init_project: test-project` on the remote.
-   - Calling `init_project test-project ...` a second time fails cleanly. The failure log entry is buffered locally and gets flushed on the next mutating call (it will not appear on the remote until then; confirm this is what happens by inspecting `.mcp-pending-logs.ndjson` in the working clone).
+   - Calling `init_project test-project ...` a second time fails cleanly. Because this is a mutating tool failure, it produces a log-only commit with a `status: "error"` action-log entry on the remote.
    - Read calls (`list_projects`, `get_project`) return data but produce **no** new commit. The action log entry for the read appears in `.mcp-pending-logs.ndjson` locally.
    - The next mutating call drains the pending buffer: its commit contains the pending read log entries plus its own mutating entry, in original order. `.mcp-pending-logs.ndjson` is empty after this commit.
 6. **Docker run** - `docker build -t ai-memory-mcp .` then `docker run --rm -i -e AI_MEMORY_REPO_URL=... -e AI_MEMORY_GIT_TOKEN=... -v ai-memory-data:/data/ai-memory ai-memory-mcp`. Confirm the container clones the repo, the inspector connects, calls succeed, and commits land on the remote from inside the container.
 7. **Action log verification** - after each mutating test, show the user which lines they should see appended to `MCP_ACTION_LOG.ndjson`, including `client_name` and `client_version` populated from the MCP inspector's handshake.
 8. **Failure cases** - calling `get_project` on a nonexistent project, `append_conversation_turn` with a bad `conversation_id`, `init_project` with an invalid slug, running with a token that lacks write permission. Confirm each failure is reported clearly. For tool-input failures on mutating tools, confirm a `status: "error"` entry is appended to `MCP_ACTION_LOG.ndjson` and pushed to the remote. For read failures, the error entry goes into the pending buffer. For startup failures (bad token, unreachable repo), confirm the server exits cleanly without accepting any MCP calls.
-9. **Bootstrap PROJECTS.json** - point `AI_MEMORY_REPO_URL` at a brand-new repo containing only a README (no `PROJECTS.json`). Start the server. Confirm it auto-creates `PROJECTS.json: []`, commits `internal:bootstrap_projects_json`, pushes, then waits on stdio. Restarting the server after this should not produce another bootstrap commit.
-10. **Delete script** - with `test-project` already created (from step 5), run `npm run delete -- test-project` on the same working clone (or any clone of the same remote). Confirm: `projects/test-project/` is gone, the entry is removed from `PROJECTS.json`, a `script:delete_project: test-project` commit lands on the remote, and `MCP_ACTION_LOG.ndjson` has a corresponding line. Re-run `npm run delete -- test-project` and confirm it fails cleanly with an error log entry pushed.
-11. **Manual edit picks up automatically** - open `projects/test-project/DECISIONS.md` in your editor, append a sentence, commit, push. Then have the MCP server call `get_project test-project` and confirm the new sentence is in the returned content (the server's `git fetch + reset --hard` picked it up).
+9. **Bootstrap repository metadata** - point `AI_MEMORY_REPO_URL` at a brand-new repo containing only a README (no `PROJECTS.json`, action log, or `.gitignore`). Start the server. Confirm it auto-creates `PROJECTS.json: []`, creates `MCP_ACTION_LOG.ndjson`, ensures `.gitignore` excludes `.mcp-pending-logs.ndjson`, commits `internal:bootstrap_repository`, pushes, then waits on stdio. Restarting the server after this should not produce another bootstrap commit.
+10. **Manual edit picks up automatically** - open `projects/test-project/DECISIONS.md` in your editor, append a sentence, commit, push. Then have the MCP server call `get_project test-project` and confirm the new sentence is in the returned content (the server's `git fetch + reset --hard` picked it up).
+11. **Delete script** - with `test-project` already created and manually edited, run `npm run delete -- test-project` on the same working clone (or any clone of the same remote). Confirm: `projects/test-project/` is gone, the entry is removed from `PROJECTS.json`, a `script:delete_project: test-project` commit lands on the remote, and `MCP_ACTION_LOG.ndjson` has a corresponding line. Re-run `npm run delete -- test-project` and confirm it fails cleanly with an error log entry pushed.
 
 ---
 
@@ -504,7 +522,7 @@ On `initialize`, the server stores `clientInfo.name` and `clientInfo.version` fo
 - `codex-vscode` (OpenAI Codex VS Code extension)
 - any other future MCP-aware client
 
-This is **automatic** - clients do not have to opt in. There is no caller-supplied identity field; `client_name`/`client_version` from the handshake are the sole source of identity.
+This is **automatic** - clients do not have to opt in. There is no caller-supplied identity field; `client_name`/`client_version` from the handshake are the sole source of identity. If a client omits either field, omit that optional field from the action log rather than inventing a value.
 
 ### Out of scope for this MCP server
 
@@ -527,6 +545,33 @@ append_todo
 update_current_state
 log_prompt
 ```
+
+## Source File Responsibilities
+
+- `index.ts` - load config, run startup sync/bootstrap, create the MCP server, capture client identity on initialize, register tools, and connect stdio transport.
+- `schemas.ts` - define TypeScript types and strict Zod schemas for config, `PROJECTS.json`, action-log entries, and every tool input/output.
+- `repo.ts` - own working-clone resolution, git command execution, startup bootstrap, fetch/reset, commit/push retry loops, path helpers, JSON read/write, and the read/mutate wrapper functions.
+- `logger.ts` - create action-log entries, append compact NDJSON, read/drain/truncate `.mcp-pending-logs.ndjson`, and redact secrets from messages.
+- `tools.ts` - implement tool bodies using validated inputs and repo helpers. Tool bodies should be mostly filesystem/data transformations; git sync and logging stay in `repo.ts`/`logger.ts`.
+
+## Common Tool Validation
+
+Apply these rules before any tool body runs:
+
+- Use strict schemas: reject unknown input fields and wrong types.
+- Do not rely on SDK-level pre-validation in a way that bypasses action logging. The registered handler must catch validation errors, create the tool's `status: "error"` action-log entry through the normal read/mutate wrapper, and then return the MCP error.
+- Trim `project_id`, `display_name`, `title`, and short text fields before validation. `content`, `rationale`, and other Markdown body fields keep their internal whitespace but must not be empty after trimming.
+- Reject newlines in `display_name` and `title`; they are used in Markdown headings and front matter.
+- Validate `project_id` with the project slug regex and then resolve paths from `PROJECTS.json`, not from caller-provided path fragments.
+- Validate `conversation_id` with this regex before using it in a path:
+
+```regex
+^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z--[a-z0-9-]+(?:-\d+)?$
+```
+
+- When `source_conversation_id` is provided, validate it with the same regex and require the corresponding file to exist under the same project's `conversations/` directory.
+- Return repo-relative paths in tool outputs, never absolute host/container paths.
+- For front matter scalar values, either JSON-escape the string value or otherwise emit valid YAML-safe quoted strings. Do not allow raw newlines in front matter values.
 
 ---
 
@@ -687,8 +732,9 @@ Input:
 Behavior:
 
 1. Validate project exists.
-2. Validate conversation file exists.
-3. Append:
+2. Validate `conversation_id` against the common regex.
+3. Validate conversation file exists.
+4. Append:
 
 ```md
 ---
@@ -768,6 +814,8 @@ Append to `TODO.md`.
 For `priority: "now"`, append under `## Now`.
 
 For `priority: "later"` or absent, append under `## Later`.
+
+If the target heading is missing because of a manual edit, append the missing heading at the end of the file and then append the item under it.
 
 Format:
 
@@ -903,13 +951,13 @@ The script is intentionally **not** an MCP tool. Deletion requires human intent,
 
 1. Parse `<project_id>` from argv. Validate against the slug regex; exit with a clear error if invalid.
 2. Resolve the working clone the same way the MCP server does (same env vars: `AI_MEMORY_REPO_URL`, `AI_MEMORY_GIT_TOKEN`, `AI_MEMORY_WORK_DIR`, `AI_MEMORY_BRANCH`). If they're missing, exit.
-3. `git fetch origin $BRANCH && git reset --hard origin/$BRANCH`.
-4. Load `PROJECTS.json`. If `<project_id>` is not present, exit with a clear error (also append a `status: "error"` log entry as in step 8 below, and commit + push it so the failed deletion attempt is recorded).
+3. `git fetch origin $BRANCH && git reset --hard origin/$BRANCH`. If this fails, append a `script:delete_project` error entry to `.mcp-pending-logs.ndjson` best-effort and exit non-zero.
+4. Load `PROJECTS.json`. If `<project_id>` is not present, read pending logs, append the pending lines plus a `script:delete_project` log entry with `status: "error"` to `MCP_ACTION_LOG.ndjson`, commit + push `script:delete_project: error: <project_id>`, truncate pending logs only after successful push, then exit with a clear error.
 5. Read `.mcp-pending-logs.ndjson` into memory (do not truncate yet).
 6. Remove the entry for `<project_id>` from `PROJECTS.json`.
 7. Recursively remove `projects/<project_id>/` from disk.
 8. Append the buffered pending lines (if any) plus a `script:delete_project` log entry to `MCP_ACTION_LOG.ndjson`.
-9. `git add -A` (captures both the directory removal and the JSON/log changes).
+9. `git add -A -- PROJECTS.json MCP_ACTION_LOG.ndjson projects/<project_id>` (captures the directory removal and the JSON/log changes without risking local-only files).
 10. `git commit -m "script:delete_project: <project_id>"`.
 11. `git push origin $BRANCH`, with the same retry-on-rejection logic as the MCP server's mutating-tool flow (up to 3 retries).
 12. On successful push, truncate `.mcp-pending-logs.ndjson`.
@@ -918,7 +966,7 @@ The script does **not** require the MCP server to be stopped, but running both a
 
 ## Caveats
 
-- If your working clone is on a different machine than the MCP server's clone, `git push --rebase` style conflicts can occur. Push-retry handles them.
+- If your working clone is on a different machine than the MCP server's clone, concurrent push rejections can occur. Push-retry handles them.
 - The MCP server's next call will `git fetch + reset --hard`, picking up the deletion automatically.
 
 ---
@@ -960,26 +1008,28 @@ The MCP server operates against a local working clone of the git-backed memory r
 - `AI_MEMORY_REPO_URL` - URL of the git repo (any provider). HTTPS (e.g. `https://github.com/<owner>/<name>.git`, `https://gitlab.com/<owner>/<name>.git`, `https://git.example.com/<owner>/<name>.git`) or SSH (`git@github.com:<owner>/<name>.git`). **Required.**
 - `AI_MEMORY_GIT_TOKEN` - Access token used for HTTPS auth. Optional. If set, the server injects it into the URL at clone time. Ignored for SSH URLs (use mounted SSH keys instead).
 - `AI_MEMORY_GIT_TOKEN_USER` - Username paired with the token for HTTPS auth. Optional, defaults to `x-access-token` (works for GitHub). Set to `oauth2` for GitLab, or per your provider's docs.
-- `AI_MEMORY_WORK_DIR` - Absolute path to the working clone on disk. **Required.** Defaults to `/data/ai-memory` in the Docker image.
+- `AI_MEMORY_WORK_DIR` - Absolute path to the working clone on disk. **Required outside Docker.** Defaults to `/data/ai-memory` in the Docker image.
 - `AI_MEMORY_BRANCH` - Branch to read/write. Optional, defaults to `main`.
 - `AI_MEMORY_COMMIT_AUTHOR_NAME` - Git author name. Optional, defaults to `ai-memory-mcp`.
 - `AI_MEMORY_COMMIT_AUTHOR_EMAIL` - Git author email. Optional, defaults to `ai-memory-mcp@localhost`.
 
 Auth resolution at clone time:
 
-- If URL scheme is HTTPS and `AI_MEMORY_GIT_TOKEN` is set: rewrite URL to `https://<AI_MEMORY_GIT_TOKEN_USER>:<AI_MEMORY_GIT_TOKEN>@<host>/<path>` for the clone, then `git remote set-url origin <authenticated-url>` so subsequent pushes auth correctly. (Note: this stores the token in the clone's `.git/config` inside the container, which is acceptable for a container-local clone but never push the clone itself to another remote.)
+- If URL scheme is HTTPS and `AI_MEMORY_GIT_TOKEN` is set: URL-encode the username and token, rewrite URL to `https://<AI_MEMORY_GIT_TOKEN_USER>:<AI_MEMORY_GIT_TOKEN>@<host>/<path>` for the clone, then `git remote set-url origin <authenticated-url>` so subsequent pushes auth correctly. (Note: this stores the token in the clone's `.git/config` inside the container, which is acceptable for a container-local clone but never push the clone itself to another remote.)
 - If URL scheme is HTTPS and `AI_MEMORY_GIT_TOKEN` is not set: use URL as-is. User is responsible for embedding auth in the URL or the clone will fail on private repos.
 - If URL scheme is SSH: ignore `AI_MEMORY_GIT_TOKEN`. The container must have an SSH key mounted at `/root/.ssh/id_*` or `~/.ssh/id_*` and any required known_hosts entry.
+- Never print the authenticated remote URL. Redact tokens from all stderr messages and action-log `message` fields.
 
 Startup behavior (executed once before the server accepts any MCP calls):
 
 1. Verify required env vars are set (`AI_MEMORY_REPO_URL`, `AI_MEMORY_WORK_DIR`). If not, exit with a clear error.
 2. If `AI_MEMORY_WORK_DIR` does not exist or is empty: `git clone --branch $BRANCH <resolved-url> $WORK_DIR`.
-3. If `AI_MEMORY_WORK_DIR` already contains a clone of the correct repo: `git fetch origin $BRANCH && git reset --hard origin/$BRANCH`.
-4. Verify push access by performing `git push --dry-run origin $BRANCH`. If verification fails, exit.
-5. **Bootstrap `PROJECTS.json`**: if `PROJECTS.json` does not exist in the cloned repo, create it with the content `[]`, append a log entry `{ tool: "internal:bootstrap_projects_json", status: "ok" }` to `MCP_ACTION_LOG.ndjson` (creating that file too if missing), `git add` both, `git commit -m "internal:bootstrap_projects_json"`, `git push`. If push fails, exit.
-6. **Flush pending read logs**: if `.mcp-pending-logs.ndjson` exists and is non-empty (left over from a previous crash or shutdown), append its lines to `MCP_ACTION_LOG.ndjson`, commit `internal:flush_pending_logs`, push, and truncate the pending file. If push fails, exit.
-7. Only after these checks pass, open the MCP stdio transport.
+3. If `AI_MEMORY_WORK_DIR` exists, is non-empty, and is not a clone of the configured repo/branch, exit with a clear error instead of deleting or overwriting it. Compare remotes after stripping credentials so authenticated HTTPS URLs match their unauthenticated form.
+4. If `AI_MEMORY_WORK_DIR` already contains a clone of the correct repo: `git fetch origin $BRANCH && git reset --hard origin/$BRANCH`.
+5. Verify push access by performing `git push --dry-run origin $BRANCH`. If verification fails, exit.
+6. **Bootstrap repository metadata**: ensure `PROJECTS.json` exists with `[]`, ensure `MCP_ACTION_LOG.ndjson` exists, ensure `.gitignore` contains `.mcp-pending-logs.ndjson`, and create the local `projects/` directory if missing. If any tracked file changed, append a log entry `{ tool: "internal:bootstrap_repository", status: "ok" }` to `MCP_ACTION_LOG.ndjson`, `git add PROJECTS.json MCP_ACTION_LOG.ndjson .gitignore`, `git commit -m "internal:bootstrap_repository"`, and `git push`. If push fails, exit.
+7. **Flush pending read logs**: if `.mcp-pending-logs.ndjson` exists and is non-empty (left over from a previous crash or shutdown), append its lines to `MCP_ACTION_LOG.ndjson`, commit `internal:flush_pending_logs`, push, and truncate the pending file. If push fails, exit.
+8. Only after these checks pass, open the MCP stdio transport.
 
 If any step fails, the server prints a clear, single-line error containing which env var or which git operation failed, then exits with non-zero status.
 
@@ -1010,15 +1060,19 @@ Note on traceability: the action log entry does not carry the commit SHA - recor
 
 ### Failure handling for mutating calls
 
+If step 2 fails before the tool body runs (for example, the remote is unreachable), do not use stale local data. Append a `status: "error"` entry for this call to `.mcp-pending-logs.ndjson` best-effort, release the mutex, and return an error. The entry will be flushed by a later successful startup or mutating call.
+
 If any of steps 3-8 fail:
 
 1. `git reset --hard origin/$BRANCH` to discard partial data changes.
 2. Re-read the (still-intact) `.mcp-pending-logs.ndjson` into memory.
 3. Append the buffered pending lines + a `status: "error"` entry for this call to `MCP_ACTION_LOG.ndjson`.
 4. `git add MCP_ACTION_LOG.ndjson`, `git commit -m "<tool>: error: <project_id_or_-->"`, `git push` (with the same retry policy as the success path).
-5. On successful push: truncate `.mcp-pending-logs.ndjson`. On failed push: leave `.mcp-pending-logs.ndjson` as-is (so the buffered lines will be retried on the next call), log to stderr, and continue.
+5. On successful push: truncate `.mcp-pending-logs.ndjson`. On failed push: append this call's `status: "error"` entry to `.mcp-pending-logs.ndjson` if it is not already there, leave existing pending lines intact, log to stderr, and continue.
 6. Release mutex.
 7. Return error to the MCP caller.
+
+If the error-logging commit itself is rejected because another writer pushed first, retry the error-log flow from the fresh remote state up to 3 times. Do not duplicate pending log lines across retries.
 
 ### Read-only-tool flow
 
@@ -1043,6 +1097,8 @@ If steps 2-3 fail (e.g. the remote is unreachable), still append a `status: "err
 target: <relative path or "-">
 client: <client_name>@<client_version or "-">
 ```
+
+Set author and committer per commit using the configured env vars (`AI_MEMORY_COMMIT_AUTHOR_NAME`, `AI_MEMORY_COMMIT_AUTHOR_EMAIL`) via git `-c user.name=... -c user.email=...` or `GIT_AUTHOR_*`/`GIT_COMMITTER_*` environment variables. Do not mutate global git config.
 
 ### Authentication
 
@@ -1092,7 +1148,7 @@ The `tool` field in `MCP_ACTION_LOG.ndjson` distinguishes call origin:
 
 - MCP tools use their bare name: `init_project`, `start_conversation`, `save_decision`, etc.
 - Manually-invoked scripts use the `script:` prefix: `script:delete_project`.
-- Internal server actions use the `internal:` prefix: `internal:bootstrap_projects_json`, `internal:flush_pending_logs`.
+- Internal server actions use the `internal:` prefix: `internal:bootstrap_repository`, `internal:flush_pending_logs`.
 
 ## PROJECTS.json Optional Fields
 
@@ -1153,7 +1209,7 @@ MCP tools should return clear errors for:
 - malformed `PROJECTS.json`
 - filesystem write failure
 
-Failed calls must still append to `MCP_ACTION_LOG.ndjson`.
+Failed calls must still create an action-log entry. Mutating failures are pushed to `MCP_ACTION_LOG.ndjson` when the remote is reachable; read failures and remote-unreachable failures may be buffered first in `.mcp-pending-logs.ndjson`.
 
 ---
 
@@ -1182,9 +1238,9 @@ projects/test-project/
 
 6. `PROJECTS.json` contains exactly one entry for `test-project`.
 7. The `init_project` call produces exactly one new commit on the configured branch in the remote, with message `init_project: test-project`.
-8. Calling `init_project` again with the same `project_id` fails cleanly. The error log entry is buffered locally in `.mcp-pending-logs.ndjson` (not yet on the remote).
-9. `MCP_ACTION_LOG.ndjson` records **every** MCP call (read and write, success and failure). Each call corresponds to exactly one line.
-10. Mutating MCP tool calls produce exactly one commit and one push each. Read-only calls produce no commit on their own; their log lines are buffered in `.mcp-pending-logs.ndjson` and flushed into the next mutating call's commit.
+8. Calling `init_project` again with the same `project_id` fails cleanly and produces a log-only remote commit with a `status: "error"` entry.
+9. `MCP_ACTION_LOG.ndjson` eventually records **every** MCP call (read and write, success and failure). Each call corresponds to exactly one line; read-only calls may sit in `.mcp-pending-logs.ndjson` until the next mutation or startup flush.
+10. Successful mutating MCP tool calls, and mutating input failures when the remote is reachable, produce exactly one commit and one push each. Read-only calls produce no commit on their own; their log lines are buffered in `.mcp-pending-logs.ndjson` and flushed into the next mutating call's commit.
 11. After a mutating call follows a sequence of reads, the resulting commit contains the buffered read log lines (in original order) plus the mutating call's own log line, and `.mcp-pending-logs.ndjson` is truncated.
 12. Action log entries include `client_name` and `client_version` from the MCP `initialize` handshake.
 13. MCP `list_projects` returns `test-project`.
@@ -1196,11 +1252,7 @@ projects/test-project/
 19. MCP `log_prompt` creates a prompt Markdown file.
 20. All generated files are git-trackable plain text.
 21. `.mcp-pending-logs.ndjson` is never committed (verify with `git status` after reads).
-22. Starting the server against a brand-new repo (no `PROJECTS.json` present) auto-creates it with `[]` and commits `internal:bootstrap_projects_json`. Restarting against the now-bootstrapped repo does not produce a second bootstrap commit.
-23. `npm run delete -- test-project` removes `projects/test-project/`, removes the entry from `PROJECTS.json`, produces a `script:delete_project: test-project` commit on the remote, and appends a log entry. Re-running for the same `project_id` fails cleanly with a pushed error log entry.
-24. A manual edit to any project file (e.g. appending a line to `DECISIONS.md` from your editor, then `git push`) is picked up by the next MCP read of that file.
+22. Starting the server against a brand-new repo (no `PROJECTS.json`, action log, or pending-log gitignore entry present) auto-creates the metadata and commits `internal:bootstrap_repository`. Restarting against the now-bootstrapped repo does not produce a second bootstrap commit.
+23. Before deleting `test-project`, a manual edit to any project file (e.g. appending a line to `DECISIONS.md` from your editor, then `git push`) is picked up by the next MCP read of that file.
+24. `npm run delete -- test-project` removes `projects/test-project/`, removes the entry from `PROJECTS.json`, produces a `script:delete_project: test-project` commit on the remote, and appends a log entry. Re-running for the same `project_id` fails cleanly with a pushed error log entry.
 25. `docker build -t ai-memory-mcp .` succeeds and `docker run --rm -i -e AI_MEMORY_REPO_URL=... -e AI_MEMORY_GIT_TOKEN=... -v ai-memory-data:/data/ai-memory ai-memory-mcp` performs the same end-to-end flow as the local Node run.
-
-```
-
-```
